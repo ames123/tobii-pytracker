@@ -1,23 +1,25 @@
 from pathlib import Path
 import pandas as pd
 import numpy as np
-from tobii_pytracker.analyze.bbox import parse_objects_bboxes, point_inside_bbox
+from tobii_pytracker.analyze.bbox import (
+    parse_objects_bboxes,
+    extract_image_bboxes,
+    point_inside_bbox,
+)
 
 
 def _extract_aoi_from_bboxes(x: float, y: float, raw_bboxes) -> str | None:
-    """Dopasowuje punkt (x, y) do obszaru AOI"""
+    """Dopasowuje punkt (x, y) do obszaru AOI (Bounding Box)."""
     if pd.isna(x) or pd.isna(y) or raw_bboxes is None:
         return None
 
     parsed = parse_objects_bboxes(raw_bboxes)
     boxes = (
-        parsed.get("image_bboxes")
-        or parsed.get("words")
-        or parsed.get("timeseries_bboxes")
-        or parsed.get("bboxes")
-        or []
-        if isinstance(parsed, dict)
-        else parsed
+        extract_image_bboxes(parsed)
+        or (parsed.get("words") if isinstance(parsed, dict) else None)
+        or (parsed.get("timeseries_bboxes") if isinstance(parsed, dict) else None)
+        or (parsed.get("bboxes") if isinstance(parsed, dict) else None)
+        or (parsed if isinstance(parsed, list) else [])
     )
 
     for idx, item in enumerate(boxes):
@@ -30,11 +32,40 @@ def _extract_aoi_from_bboxes(x: float, y: float, raw_bboxes) -> str | None:
     return None
 
 
+def _assign_grid_aoi(
+    x_series: pd.Series,
+    y_series: pd.Series,
+    rows: int = 3,
+    cols: int = 3,
+) -> pd.Series:
+    """
+    Dzieli obszar spojrzeń (wyśrodkowany układ współrzędnych) na siatkę rows x cols
+    i zwraca etykiety w formacie Grid_R{wiersz}_C{kolumna} (wiersz 0 to góra obrazu).
+    """
+    valid = x_series.notna() & y_series.notna()
+    labels = pd.Series(pd.NA, index=x_series.index, dtype="object")
+    if not valid.any():
+        return labels
+
+    x_min, x_max = x_series[valid].min(), x_series[valid].max()
+    y_min, y_max = y_series[valid].min(), y_series[valid].max()
+
+    x_span = x_max - x_min if x_max != x_min else 1.0
+    y_span = y_max - y_min if y_max != y_min else 1.0
+
+    c_idx = (((x_series[valid] - x_min) / x_span) * cols).astype(int).clip(0, cols - 1)
+    r_idx = (((y_max - y_series[valid]) / y_span) * rows).astype(int).clip(0, rows - 1)
+
+    labels.loc[valid] = "Grid_R" + r_idx.astype(str) + "_C" + c_idx.astype(str)
+    return labels
+
+
 def create_event_log(
     source: pd.DataFrame | Path | str,
     task_type: str | None = None,
     aoi_col: str | None = None,
     analyzer: object | None = None,
+    grid_shape: tuple[int, int] | None = None,
     participant_col: str = "set_name",
     stimulus_col: str = "slide_index",
     time_col: str = "system_time",
@@ -45,6 +76,11 @@ def create_event_log(
 ) -> pd.DataFrame:
     """
     Generuje Event Log z danych okulograficznych (DataFrame z DataLoader lub ścieżka do CSV).
+    Obsługuje 3 tryby wyznaczania AOI:
+    - klastry (przekazany analyzer, np. ClusterAnalyzer),
+    - siatkę (przekazany grid_shape, np. (3, 3)),
+    - bounding boxy (kolumna 'objects_bboxes' z tobii-pytracker).
+
     Zwraca 12 wymaganych kolumn ze specyfikacji.
     """
     if isinstance(source, (str, Path)):
@@ -52,13 +88,14 @@ def create_event_log(
     else:
         df = source.copy()
 
-    # 1. Uruchomienie analizatora z tobii-pytracker
     if analyzer is not None:
         df = analyzer.analyze(df)
 
-    # 2. Wyznaczenie obszaru AOI ('activity')
     if aoi_col and aoi_col in df.columns:
         df["activity"] = df[aoi_col]
+    elif grid_shape is not None:
+        rows, cols = grid_shape
+        df["activity"] = _assign_grid_aoi(df[x_col], df[y_col], rows=rows, cols=cols)
     elif "cluster" in df.columns:
         df["activity"] = np.where(df["cluster"] == -1, None, "Cluster_" + df["cluster"].astype(str))
     elif "objects_bboxes" in df.columns:
@@ -68,18 +105,16 @@ def create_event_log(
         ]
     else:
         raise ValueError(
-            "Brak przypisanych obszarów AOI. Podaj 'aoi_col', przekaż 'analyzer' (np. ClusterAnalyzer) "
-            "lub dostarcz dane z kolumną 'cluster' / 'objects_bboxes'."
+            "Brak przypisanych obszarów AOI. Podaj 'aoi_col', 'grid_shape', przekaż 'analyzer' "
+            "(np. ClusterAnalyzer) lub dostarcz dane z kolumną 'cluster' / 'objects_bboxes'."
         )
 
-    # 3. Odfiltrowanie szumu i punktów spoza AOI oraz sortowanie po czasie
     df = df[df["activity"].notna() & (df["activity"] != "-1") & (df["activity"] != "None")].copy()
     if df.empty:
         return pd.DataFrame()
 
     df = df.sort_values([participant_col, stimulus_col, time_col]).reset_index(drop=True)
 
-    # 4. Konwersja czasu na Datetime
     if pd.api.types.is_numeric_dtype(df[time_col]):
         max_t = df[time_col].max()
         unit = "us" if max_t > 1e14 else ("ms" if max_t > 1e11 else "s")
@@ -97,7 +132,6 @@ def create_event_log(
     else:
         df["timestamp"] = pd.to_datetime(df[time_col])
 
-    # 5. Łączenie kolejnych odczytów z tego samego obszaru AOI w jedną wizytę
     is_new_visit = (
         (df[participant_col] != df[participant_col].shift())
         | (df[stimulus_col] != df[stimulus_col].shift())
@@ -105,7 +139,6 @@ def create_event_log(
     )
     df["visit_id"] = is_new_visit.cumsum()
 
-    # 6. Agregacja punktów w ramach jednej wizyty
     file_col = next(
         (c for c in ("screenshot_file", "screenshot_path", "input_data") if c in df.columns),
         None,
@@ -125,7 +158,6 @@ def create_event_log(
 
     log = df.groupby([participant_col, stimulus_col, "visit_id"], as_index=False).agg(**agg_dict)
 
-    # 7. Budowa 12 kolumn ze specyfikacji
     log["duration_ms"] = (
         (log["end_timestamp"] - log["start_timestamp"]).dt.total_seconds() * 1000
     ).round().astype(int)
@@ -174,7 +206,6 @@ def create_event_log(
             }
         )
 
-    # 8. Zapis do CSV (tworzy nowy plik lub nadpisuje istniejący)
     if save_path is not None:
         out_path = Path(save_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -183,7 +214,6 @@ def create_event_log(
     return log
 
 
-#do testowania czy działa
 if __name__ == "__main__":
     from tobii_pytracker.analyze.data_loader import DataLoader
     from tobii_pytracker.configs.custom_config import CustomConfig
@@ -194,22 +224,30 @@ if __name__ == "__main__":
 
     config = CustomConfig(str(config_path))
     loader = DataLoader(config, root=data_root)
-    gaze_data = loader.get_all_data(flatten=True)
-    if isinstance(gaze_data, dict):
-        gaze_data = pd.concat(gaze_data.values(), ignore_index=True)
+    raw_data = loader.get_all_data(flatten=True)
 
-    cluster_model = ClusterAnalyzer(
-        output_folder=Path("./analysis_outputs/clusters"),
-        eps=30.0,
-        min_samples=3,
-    )
+    if isinstance(raw_data, dict):
+        batches = list(raw_data.values())
+    else:
+        batches = [raw_data]
+
+    all_logs = []
+    for df_part in batches:
+        cluster_model = ClusterAnalyzer(
+            output_folder=Path("./analysis_outputs/clusters"),
+            eps=50.0,
+            min_samples=3,
+        )
+        log_part = create_event_log(df_part, analyzer=cluster_model)
+        if not log_part.empty:
+            all_logs.append(log_part)
 
     out_csv = Path("./analysis_outputs/event_log.csv")
-    event_log = create_event_log(
-        gaze_data,
-        analyzer=cluster_model,
-        save_path=out_csv,
-    )
-
-    print(f"Zapisano plik: {out_csv.resolve()} (istnieje: {out_csv.exists()}, wierszy: {len(event_log)})")
-    print(event_log.head(10))
+    if all_logs:
+        event_log = pd.concat(all_logs, ignore_index=True)
+        out_csv.parent.mkdir(parents=True, exist_ok=True)
+        event_log.to_csv(out_csv, index=False)
+        print(f"Zapisano plik: {out_csv.resolve()} (istnieje: {out_csv.exists()}, wierszy: {len(event_log)})")
+        print(event_log.head(10))
+    else:
+        print("Nie wygenerowano żadnych wierszy w Event Logu.")

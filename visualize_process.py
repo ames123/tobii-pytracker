@@ -59,9 +59,19 @@ def main():
             min_samples=3,
         )
 
+        # klastry
+        # event_log_stim = create_event_log(
+        #     df_raw_stim,
+        #     analyzer=cluster_model,
+        #     save_path=None,
+        # )
+        
+        # dla grida 3x3
+        # event_log_stim = create_event_log(df_raw_stim, grid_shape=(3, 3), save_path=None)
+        
+        #dla bounding boxa
         event_log_stim = create_event_log(
             df_raw_stim,
-            analyzer=cluster_model,
             save_path=None,
         )
 
@@ -100,7 +110,7 @@ def main():
 
         # Pobieramy czystą nazwę obrazka (np. z kolumny stimulus_id w event_log lub z klucza)
         actual_stim = df_clean["stimulus_id"].iloc[0] if "stimulus_id" in df_clean.columns else stim_id
-        clean_name = Path(str(actual_stim)).stem
+        clean_name = f"{Path(str(actual_stim)).stem}_grid"
 
         # Częstotliwość przejść (Directly-Follows Graph)
         dfg, start_act, end_act = pm4py.discover_dfg(log)
